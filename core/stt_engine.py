@@ -1,6 +1,7 @@
 import io
 import os
-import tempfile
+import wave
+import numpy as np
 import streamlit as st
 
 AVIATION_PROMPT = (
@@ -14,6 +15,35 @@ AVIATION_PROMPT = (
     "hold short, line up and wait, cleared for takeoff, cleared to land, "
     "touch and go, full stop, upwind, downwind, wilco, negative contact, traffic sighted."
 )
+
+
+def _wav_bytes_to_float32_16k(audio_bytes: bytes) -> np.ndarray:
+    """Decode WAV bytes from st.audio_input into a 16kHz mono float32 array, bypassing PyAV."""
+    with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
+        channels = wf.getnchannels()
+        sample_width = wf.getsampwidth()
+        sample_rate = wf.getframerate()
+        raw_frames = wf.readframes(wf.getnframes())
+
+    if sample_width == 2:
+        audio = np.frombuffer(raw_frames, dtype=np.int16).astype(np.float32) / 32768.0
+    elif sample_width == 4:
+        audio = np.frombuffer(raw_frames, dtype=np.int32).astype(np.float32) / 2147483648.0
+    elif sample_width == 1:
+        audio = (np.frombuffer(raw_frames, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    else:
+        raise ValueError(f"Unsupported WAV sample width: {sample_width} bytes")
+
+    if channels > 1:
+        audio = audio.reshape(-1, channels).mean(axis=1)
+
+    if sample_rate != 16000 and len(audio) > 0:
+        target_length = int(round(len(audio) * 16000 / float(sample_rate)))
+        old_idx = np.linspace(0, len(audio) - 1, num=len(audio))
+        new_idx = np.linspace(0, len(audio) - 1, num=target_length)
+        audio = np.interp(new_idx, old_idx, audio).astype(np.float32)
+
+    return np.ascontiguousarray(audio, dtype=np.float32)
 
 
 @st.cache_resource(show_spinner="Loading local Whisper speech recognition model...")
@@ -31,7 +61,7 @@ def transcribe_pilot_audio(audio_bytes: bytes) -> str:
     if not api_key and "OPENAI_API_KEY" in st.secrets:
         api_key = st.secrets["OPENAI_API_KEY"]
 
-    # Option 1: Cloud API (ideal for Streamlit Community Cloud low-RAM instances)
+    # Option 1: Cloud API (if configured in Streamlit Secrets)
     if api_key:
         from openai import OpenAI
 
@@ -46,20 +76,16 @@ def transcribe_pilot_audio(audio_bytes: bytes) -> str:
         )
         return transcript.text.strip()
 
-    # Option 2: Local faster-whisper execution
-    model = _load_local_whisper()
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-        tmp.write(audio_bytes)
-        tmp_path = tmp.name
+    # Option 2: Local faster-whisper using pre-decoded 16kHz NumPy array
+    audio_array = _wav_bytes_to_float32_16k(audio_bytes)
+    if audio_array.size == 0:
+        return ""
 
-    try:
-        segments, _ = model.transcribe(
-            tmp_path,
-            beam_size=5,
-            initial_prompt=AVIATION_PROMPT,
-            vad_filter=True,
-        )
-        return " ".join(seg.text.strip() for seg in segments).strip()
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+    model = _load_local_whisper()
+    segments, _ = model.transcribe(
+        audio_array,
+        beam_size=5,
+        initial_prompt=AVIATION_PROMPT,
+        vad_filter=True,
+    )
+    return " ".join(seg.text.strip() for seg in segments).strip()
